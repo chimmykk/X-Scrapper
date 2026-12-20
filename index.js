@@ -6,7 +6,8 @@ const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
 
 class TwitterScraper {
-  constructor(configPath = 'config.json') {
+  constructor(configPath = 'config.json', useBlipbird = false) {
+    this.useBlipbird = useBlipbird;
     this.configPath = path.join(__dirname, configPath);
     this.config = null;
   }
@@ -28,7 +29,7 @@ class TwitterScraper {
     const dirs = [this.config.storageFolder.csv, this.config.storageFolder.json];
     for (const dir of dirs) {
       try {
-        await fs.mkdir(dir, { recursive: true });
+        await fs.mkdir(this.useBlipbird ? path.join(__dirname, dir) : dir, { recursive: true });
       } catch (_) {}
     }
   }
@@ -42,10 +43,13 @@ class TwitterScraper {
   }
 
   async fetchTweets(username, sinceTimestamp, cursor = null) {
-    const baseUrl = 'https://api.twitterapi.io/twitter/tweet/advanced_search';
+    const host = this.useBlipbird ? 'https://api.blipbird.com' : 'https://api.twitterapi.io';
+    const baseUrl = `${host}/twitter/tweet/advanced_search`;
     const queryParams = new URLSearchParams({
       queryType: 'Latest',
-      query: `from:${username} since:${sinceTimestamp}`
+      query: this.useBlipbird
+        ? `from:${username} since_time:${Math.floor(sinceTimestamp / 1000)}`
+        : `from:${username} since:${sinceTimestamp}`
     });
 
     if (cursor) {
@@ -57,12 +61,15 @@ class TwitterScraper {
     try {
       const response = await fetch(url, {
         method: 'GET',
+        redirect: 'error',
         headers: {
-          'X-API-Key': this.config.apiKey
+          'X-API-Key': this.useBlipbird ? this.blipbirdKey : this.config.apiKey
         }
       });
       if (!response.ok) {
-        throw new Error(`HTTP error! status: ${response.status}`);
+        const error = new Error(`HTTP error! status: ${response.status}`);
+        error.status = response.status;
+        throw error;
       }
       return await response.json();
     } catch (error) {
@@ -72,7 +79,8 @@ class TwitterScraper {
   }
 
   async loadExistingData(username, format) {
-    const folder = this.config.storageFolder[format];
+    const dir = this.config.storageFolder[format];
+    const folder = this.useBlipbird ? path.join(__dirname, dir) : dir;
     const ext = format === 'json' ? 'json' : 'csv';
     const file = path.join(folder, `${username}.${ext}`);
 
@@ -158,7 +166,12 @@ class TwitterScraper {
     console.log(`\nScraping tweets for: ${username}`);
 
     let since = userConfig.lastTimestampScrape;
-    if (!since) {
+    if (this.useBlipbird) {
+      // Accept both stored checkpoints and the initial YYYY-MM-DD_HH:mm:ss_UTC form.
+      const iso = (since || '').replace(/^(\d{4}-\d{2}-\d{2})_(\d{2}:\d{2}:\d{2})_UTC$/, '$1T$2Z');
+      since = Date.parse(this.parseTimestamp(iso));
+      if (!Number.isFinite(since)) throw new Error(`Set lastTimestampScrape for ${username} before fetching`);
+    } else if (!since) {
       const now = new Date();
       since = this.formatTimestamp(now);
       console.log(`First time scraping ${username}, using: ${this.parseTimestamp(since)}`);
@@ -168,20 +181,43 @@ class TwitterScraper {
     let cursor = null;
     let pageCount = 0;
     let latestTimestamp = null;
+    const cursors = new Set();
+    const ids = new Set();
 
     try {
       while (pageCount < this.config.maxPages) {
         console.log(`Fetching page ${pageCount + 1}...`);
         const response = await this.fetchTweets(username, since, cursor);
 
-        if (!response.tweets || response.tweets.length === 0) break;
+        if (this.useBlipbird) {
+          if (response.status !== 'success' || !Array.isArray(response.tweets) ||
+              typeof response.has_next_page !== 'boolean') {
+            throw new Error('Invalid search response');
+          }
+          // Do not advance the checkpoint past an incomplete window.
+          if (response.has_next_page) {
+            const next = response.next_cursor;
+            if (typeof next !== 'string' || !next.trim() || cursors.has(next)) {
+              throw new Error('Missing or repeated search cursor');
+            }
+            if (pageCount + 1 >= this.config.maxPages) throw new Error('Incomplete search at maxPages');
+            cursors.add(next);
+          }
+        } else if (!response.tweets || response.tweets.length === 0) break;
 
         const newTweets = response.tweets.filter(tweet => {
+          if (this.useBlipbird) {
+            const created = Date.parse(tweet.createdAt);
+            if (!tweet.id || !Number.isFinite(created)) throw new Error('Invalid tweet in search results');
+            if (created <= since || ids.has(tweet.id)) return false;
+            ids.add(tweet.id);
+            return true;
+          }
           if (!userConfig.lastTimestampScrape) return true;
           return new Date(tweet.createdAt) > new Date(this.parseTimestamp(userConfig.lastTimestampScrape));
         });
 
-        if (newTweets.length === 0) break;
+        if (!this.useBlipbird && newTweets.length === 0) break;
 
         allTweets.push(...newTweets);
 
@@ -210,27 +246,37 @@ class TwitterScraper {
       }
 
     } catch (err) {
+      if (this.useBlipbird || err.status === 410) throw err;
       console.error(`Failed to scrape ${username}:`, err);
     }
   }
 
   async scrapeAll() {
     await this.loadConfig();
+    if (this.useBlipbird) {
+      this.blipbirdKey = process.env.BLIPBIRD_API_KEY?.trim();
+      if (!this.blipbirdKey) throw new Error('Set BLIPBIRD_API_KEY for --blipbird');
+      if (this.blipbirdKey === this.config.apiKey?.trim()) throw new Error('Use a separate Blipbird key');
+      if (!Number.isSafeInteger(this.config.maxPages) || this.config.maxPages < 1) {
+        throw new Error('Set a positive integer maxPages per user');
+      }
+    }
     await this.ensureDirectories();
 
     for (const user of this.config.users) {
       await this.scrapeUser(user);
+      if (this.useBlipbird) await this.saveConfig();
     }
 
-    await this.saveConfig();
+    if (!this.useBlipbird) await this.saveConfig();
     console.log('✅ Scraping complete. Config updated.');
   }
 }
 
 // Main function to run the scraper
-export async function runScraper(configPath = 'config.json') {
+export async function runScraper(configPath = 'config.json', useBlipbird = false) {
   try {
-    const scraper = new TwitterScraper(configPath);
+    const scraper = new TwitterScraper(configPath, useBlipbird);
     await scraper.scrapeAll();
   } catch (error) {
     console.error('❌ Error running scraper:', error);
@@ -240,7 +286,8 @@ export async function runScraper(configPath = 'config.json') {
 
 if (process.argv[1] === fileURLToPath(import.meta.url)) {
   const configPath = process.argv[2] || 'config.json';
-  runScraper(configPath).catch(console.error);
+  // Explicit CLI selection only. cronjob.cjs inherits the environment.
+  runScraper(configPath, process.argv[3] === '--blipbird').catch(console.error);
 }
 
 export default TwitterScraper;
